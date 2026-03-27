@@ -1,377 +1,486 @@
-/**
- * @file rtklib_bridge.c
- * @brief RTKLIB Bridge DLL 主实现
+/*
+ * 文件路径：rtklib_bridge/bridge.c
+ *
+ * 改造说明：
+ * 1. 新增 rtklib_context_t 结构体，封装所有需要隔离的状态
+ * 2. 新增 rtklib_create_context() 创建上下文
+ * 3. 新增 rtklib_destroy_context() 销毁上下文
+ * 4. 新增 rtklib_parse_rtcm_frame_ex() 带上下文参数的解析函数
+ * 5. 保留旧接口 parse_rtcm_frame() 以兼容现有代码
  */
 
-#include "rtklib_bridge.h"
-#include "context_manager.h"
-#include <stdlib.h>
+#define ENAGPS 1
+#define ENACMP 1
+#define ENAGLO 1
+#define ENAGAL 1
+#define NFREQ  3
+
+#include "rtklib.h"
 #include <string.h>
-
- /* ==================== RTKLIB 头文件 ==================== */
- /* 如果有 RTKLIB 源码，取消下面的注释并调整路径 */
- /*
- #include "../rtklib/src/rtklib.h"
- */
-
- /* ==================== 版本定义 ==================== */
-
-#define VERSION_MAJOR   2
-#define VERSION_MINOR   0
-#define VERSION_PATCH   0
-#define VERSION_NUMBER  ((VERSION_MAJOR << 16) | (VERSION_MINOR << 8) | VERSION_PATCH)
-
-/* ==================== 全局状态（兼容旧版） ==================== */
-
-static int g_legacy_initialized = 0;
-static void* g_legacy_context = NULL;
+#include <stdlib.h>
 
 #ifdef _WIN32
 #include <windows.h>
-static CRITICAL_SECTION g_legacy_mutex;
-#else
-#include <pthread.h>
-static pthread_mutex_t g_legacy_mutex;
 #endif
 
-/* ==================== 内部函数 ==================== */
+ /* 外部回调函数（RTKLIB需要） */
+extern int showmsg(const char* format, ...) { return 0; }
+extern void settspan(gtime_t ts, gtime_t te) {}
 
-/**
- * @brief 初始化全局互斥锁
- */
-static void init_mutex(void) {
+/* 观测数据结构体（用于Java交互） */
+typedef struct {
+    int sat;
+    double P[3];
+    double L[3];
+    float snr[3];
+    char id[8];
+    char code[3][8]; /* 存放 1C, 2W 等代码 */
+} java_obs_t;
+
+/* ============================================================
+ * Context 结构体定义
+ * 每个站点/基站拥有独立的 Context，包含所有需要隔离的状态
+ * ============================================================ */
+typedef struct rtklib_context {
+    rtcm_t rtcm;                    /* RTCM 解析状态 */
+    int is_initialized;             /* 初始化标志 */
+    int context_id;                 /* Context ID（用于调试） */
+    char station_id[64];            /* 站点ID（可选） */
+
 #ifdef _WIN32
-    static LONG initialized = 0;
-    if (InterlockedCompareExchange(&initialized, 1, 0) == 0) {
-        InitializeCriticalSection(&g_legacy_mutex);
+    CRITICAL_SECTION lock;          /* Windows 临界区锁 */
+#else
+    pthread_mutex_t lock;           /* Linux 互斥锁 */
+#endif
+
+    int ref_count;                  /* 引用计数 */
+} rtklib_context_t;
+
+/* ============================================================
+ * 全局静态 Context（用于兼容旧接口）
+ * ============================================================ */
+static rtcm_t g_rtcm = { 0 };
+static int g_is_initialized = 0;
+
+#ifdef _WIN32
+static CRITICAL_SECTION g_global_lock;
+static int g_lock_initialized = 0;
+#else
+static pthread_mutex_t g_global_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+/* Context 管理表 */
+#define MAX_CONTEXTS 256
+static rtklib_context_t* g_contexts[MAX_CONTEXTS] = { NULL };
+static int g_next_context_id = 1;
+
+/* ============================================================
+ * 内部辅助函数
+ * ============================================================ */
+
+ /* 初始化全局锁 */
+static void ensure_global_lock_initialized(void) {
+#ifdef _WIN32
+    if (!g_lock_initialized) {
+        InitializeCriticalSection(&g_global_lock);
+        g_lock_initialized = 1;
     }
-#else
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-    pthread_once(&once, (void(*)(void))pthread_mutex_init);
 #endif
 }
 
-/**
- * @brief 加锁
- */
-static void lock(void) {
+/* 锁定全局锁 */
+static void lock_global(void) {
+    ensure_global_lock_initialized();
 #ifdef _WIN32
-    EnterCriticalSection(&g_legacy_mutex);
+    EnterCriticalSection(&g_global_lock);
 #else
-    pthread_mutex_lock(&g_legacy_mutex);
+    pthread_mutex_lock(&g_global_lock);
 #endif
 }
 
-/**
- * @brief 解锁
- */
-static void unlock(void) {
+/* 解锁全局锁 */
+static void unlock_global(void) {
 #ifdef _WIN32
-    LeaveCriticalSection(&g_legacy_mutex);
+    LeaveCriticalSection(&g_global_lock);
 #else
-    pthread_mutex_unlock(&g_legacy_mutex);
+    pthread_mutex_unlock(&g_global_lock);
 #endif
 }
 
-/**
- * @brief 将 RTKLIB obsd_t 转换为 JavaObs
- *
- * @param obs    RTKLIB 观测值结构体
- * @param javaObs Java 观测值结构体
- *
- * @note 如果有 RTKLIB 源码，取消此函数的注释并实现
- */
- /*
- static void convert_obs_to_java(const obsd_t* obs, JavaObs* javaObs) {
-     int i;
+/* 初始化 Context 锁 */
+static void init_context_lock(rtklib_context_t* ctx) {
+#ifdef _WIN32
+    InitializeCriticalSection(&ctx->lock);
+#else
+    pthread_mutex_init(&ctx->lock, NULL);
+#endif
+}
 
-     // 卫星号
-     javaObs->sat = obs->sat;
+/* 销毁 Context 锁 */
+static void destroy_context_lock(rtklib_context_t* ctx) {
+#ifdef _WIN32
+    DeleteCriticalSection(&ctx->lock);
+#else
+    pthread_mutex_destroy(&ctx->lock);
+#endif
+}
 
-     // 卫星ID字符串
-     satno2id(obs->sat, javaObs->id);
+/* 锁定 Context */
+static void lock_context(rtklib_context_t* ctx) {
+#ifdef _WIN32
+    EnterCriticalSection(&ctx->lock);
+#else
+    pthread_mutex_lock(&ctx->lock);
+#endif
+}
 
-     // 伪距和载波相位
-     for (i = 0; i < MAX_FREQ && i < NFREQ; i++) {
-         javaObs->P[i] = obs->P[i];
-         javaObs->L[i] = obs->L[i];
-         javaObs->snr[i] = (float)obs->SNR[i] * 0.25f;  // SNR 单位转换
+/* 解锁 Context */
+static void unlock_context(rtklib_context_t* ctx) {
+#ifdef _WIN32
+    LeaveCriticalSection(&ctx->lock);
+#else
+    pthread_mutex_unlock(&ctx->lock);
+#endif
+}
 
-         // 信号代码
-         if (obs->code[i] != CODE_NONE) {
-             strncpy(&javaObs->code[i * 8], code2obs(obs->code[i]), 8);
-         }
-     }
- }
- */
+/* ============================================================
+ * 导出函数实现 - Context 生命周期管理
+ * ============================================================ */
 
  /**
-  * @brief 解析单帧 RTCM 数据（内部实现）
+  * 创建新的 Context
   *
-  * @param ctx    上下文指针
-  * @param buff   输入数据
-  * @param len    数据长度
-  * @param outObs 输出观测值
-  * @param maxObs 最大观测值数量
-  * @return 解析出的卫星数量
+  * @param station_id 站点ID（可选，传NULL使用默认值）
+  * @return Context 指针，失败返回 NULL
   */
-static int parse_rtcm_internal(
-    RtklibContext* ctx,
-    const unsigned char* buff,
-    int len,
-    JavaObs* outObs,
-    int maxObs
-) {
-    int sat_count = 0;
-
-    if (ctx == NULL || buff == NULL || outObs == NULL || maxObs <= 0) {
-        return RTCM_ERROR_NULL_BUFFER;
+__declspec(dllexport) void* rtklib_create_context(const char* station_id) {
+    rtklib_context_t* ctx = (rtklib_context_t*)malloc(sizeof(rtklib_context_t));
+    if (!ctx) {
+        return NULL;
     }
 
-    ctx->last_used_time = 0;  /* 更新使用时间 */
+    memset(ctx, 0, sizeof(rtklib_context_t));
 
-    /*
-     * ============================================
-     * RTKLIB 解析实现
-     * ============================================
-     * 如果有 RTKLIB 源码，取消下面的注释并实现
-     *
-     * rtcm_t* rtcm = (rtcm_t*)ctx->rtcm_decoder;
-     *
-     * // 逐字节输入到 RTCM 解码器
-     * for (int i = 0; i < len; i++) {
-     *     int ret = input_rtcm3(rtcm, buff[i]);
-     *
-     *     if (ret > 0) {
-     *         // 解码成功，提取观测值
-     *         for (int j = 0; j < rtcm->obs.n && sat_count < maxObs; j++) {
-     *             convert_obs_to_java(&rtcm->obs.data[j], &outObs[sat_count]);
-     *             sat_count++;
-     *         }
-     *
-     *         ctx->total_sats += sat_count;
-     *     }
-     * }
-     *
-     * ctx->total_frames++;
-     */
+    /* 初始化 RTCM 状态 */
+    init_rtcm(&ctx->rtcm);
+    ctx->rtcm.time = utc2gpst(timeget());
+    ctx->is_initialized = 1;
+    ctx->ref_count = 1;
 
-     /* ============================================
-      * 模拟实现（用于测试，无 RTKLIB 时使用）
-      * ============================================ */
+    /* 分配 Context ID */
+    lock_global();
+    ctx->context_id = g_next_context_id++;
 
-      /* 检测 RTCM 帧头 */
-    if (len < 6 || buff[0] != 0xD3) {
-        ctx->error_count++;
-        ctx->last_error = RTCM_ERROR_PARSE_FAILED;
-        return 0;
+    /* 存入 Context 表 */
+    int slot = ctx->context_id % MAX_CONTEXTS;
+    while (g_contexts[slot] != NULL) {
+        slot = (slot + 1) % MAX_CONTEXTS;
+    }
+    g_contexts[slot] = ctx;
+    unlock_global();
+
+    /* 设置站点ID */
+    if (station_id) {
+        strncpy(ctx->station_id, station_id, sizeof(ctx->station_id) - 1);
+        ctx->station_id[sizeof(ctx->station_id) - 1] = '\0';
+    }
+    else {
+        snprintf(ctx->station_id, sizeof(ctx->station_id), "station_%d", ctx->context_id);
     }
 
-    /* 提取消息类型 */
-    int msg_type = ((buff[3] & 0x03) << 8) | ((buff[4] & 0xF0) >> 4);
+    /* 初始化锁 */
+    init_context_lock(ctx);
 
-    /* 模拟解析观测值（仅用于演示） */
-    if (msg_type == 1074 || msg_type == 1077 ||  /* GPS MSM4/MSM7 */
-        msg_type == 1094 || msg_type == 1097 ||  /* Galileo MSM4/MSM7 */
-        msg_type == 1124 || msg_type == 1127) {  /* BeiDou MSM4/MSM7 */
+    printf("[DLL] Context Created: id=%d, station=%s\n", ctx->context_id, ctx->station_id);
 
-        /* 模拟返回一些观测值 */
-        int sim_sat_count = (len % 10) + 1;  /* 模拟卫星数量 */
-        if (sim_sat_count > maxObs) {
-            sim_sat_count = maxObs;
-        }
-
-        for (int i = 0; i < sim_sat_count; i++) {
-            memset(&outObs[i], 0, sizeof(JavaObs));
-
-            /* 模拟卫星号 */
-            outObs[i].sat = i + 1;
-
-            /* 模拟卫星ID */
-            snprintf(outObs[i].id, MAX_SAT_ID_LEN, "G%02d", i + 1);
-
-            /* 模拟伪距和相位 */
-            outObs[i].P[0] = 20000000.0 + i * 1000.0;
-            outObs[i].L[0] = 105263157.0 + i * 5.0;
-            outObs[i].snr[0] = 40.0f + i * 2.0f;
-
-            /* 模拟信号代码 */
-            strncpy(&outObs[i].code[0], "C1C    ", 8);
-
-            sat_count++;
-        }
-
-        ctx->total_sats += sat_count;
-    }
-
-    ctx->total_frames++;
-
-    return sat_count;
-}
-
-/* ==================== 公共接口实现 ==================== */
-
-/**
- * @brief 获取 DLL 版本号
- */
-RTKLIB_API int rtcm_get_version(void) {
-    return VERSION_NUMBER;
-}
-
-/**
- * @brief 检查是否支持多实例模式
- */
-RTKLIB_API int rtcm_supports_multi_instance(void) {
-    return 1;  /* 新版本支持多实例 */
-}
-
-/**
- * @brief 创建独立的解析上下文
- */
-RTKLIB_API void* rtcm_create_context(void) {
-    /* 确保上下文管理器已初始化 */
-    context_manager_init();
-
-    RtklibContext* ctx = context_create();
     return ctx;
 }
 
 /**
- * @brief 销毁解析上下文
+ * 销毁 Context
+ *
+ * @param handle Context 指针
  */
-RTKLIB_API void rtcm_destroy_context(void* handle) {
-    if (handle == NULL) {
+__declspec(dllexport) void rtklib_destroy_context(void* handle) {
+    if (!handle) {
         return;
     }
 
-    RtklibContext* ctx = (RtklibContext*)handle;
+    rtklib_context_t* ctx = (rtklib_context_t*)handle;
 
-    if (context_is_valid(ctx)) {
-        context_destroy(ctx);
-    }
-}
+    lock_context(ctx);
 
-/**
- * @brief 重置上下文状态
- */
-RTKLIB_API void rtcm_reset_context(void* handle) {
-    if (handle == NULL) {
+    /* 检查引用计数 */
+    ctx->ref_count--;
+    if (ctx->ref_count > 0) {
+        unlock_context(ctx);
         return;
     }
 
-    RtklibContext* ctx = (RtklibContext*)handle;
-
-    if (context_is_valid(ctx)) {
-        context_reset(ctx);
-    }
-}
-
-/**
- * @brief 使用指定上下文解析 RTCM 数据
- */
-RTKLIB_API int rtcm_parse_frame_ex(
-    void* handle,
-    const unsigned char* buff,
-    int len,
-    JavaObs* outObs,
-    int maxObs
-) {
-    if (handle == NULL) {
-        return RTCM_ERROR_INVALID_HANDLE;
-    }
-
-    RtklibContext* ctx = (RtklibContext*)handle;
-
-    if (!context_is_valid(ctx)) {
-        return RTCM_ERROR_INVALID_HANDLE;
-    }
-
-    return parse_rtcm_internal(ctx, buff, len, outObs, maxObs);
-}
-
-/**
- * @brief 获取上下文统计信息
- */
-RTKLIB_API void rtcm_get_context_stats(
-    void* handle,
-    ContextStats* stats
-) {
-    if (handle == NULL || stats == NULL) {
-        return;
-    }
-
-    RtklibContext* ctx = (RtklibContext*)handle;
-
-    if (context_is_valid(ctx)) {
-        context_get_stats(ctx, stats);
-    }
-}
-
-/* ==================== 兼容旧版接口 ==================== */
-
-/**
- * @brief 解析 RTCM 数据（旧版，使用全局状态）
- */
-RTKLIB_API int parse_rtcm_frame(
-    const unsigned char* buff,
-    int len,
-    JavaObs* outObs,
-    int maxObs
-) {
-    int result;
-
-    init_mutex();
-    lock();
-
-    /* 延迟初始化全局上下文 */
-    if (!g_legacy_initialized) {
-        g_legacy_context = rtcm_create_context();
-        g_legacy_initialized = 1;
-    }
-
-    /* 使用全局上下文解析 */
-    result = rtcm_parse_frame_ex(g_legacy_context, buff, len, outObs, maxObs);
-
-    unlock();
-
-    return result;
-}
-
-/* ==================== DLL 入口点 ==================== */
-
-#ifdef _WIN32
-/**
- * @brief DLL 入口点
- */
-BOOL WINAPI DllMain(
-    HINSTANCE hinstDLL,
-    DWORD fdwReason,
-    LPVOID lpvReserved
-) {
-    switch (fdwReason) {
-    case DLL_PROCESS_ATTACH:
-        /* 进程加载 DLL */
-        init_mutex();
-        break;
-
-    case DLL_THREAD_ATTACH:
-        /* 新线程创建 */
-        break;
-
-    case DLL_THREAD_DETACH:
-        /* 线程退出 */
-        break;
-
-    case DLL_PROCESS_DETACH:
-        /* 进程卸载 DLL */
-        if (g_legacy_context != NULL) {
-            rtcm_destroy_context(g_legacy_context);
-            g_legacy_context = NULL;
+    /* 从全局表中移除 */
+    lock_global();
+    for (int i = 0; i < MAX_CONTEXTS; i++) {
+        if (g_contexts[i] == ctx) {
+            g_contexts[i] = NULL;
+            break;
         }
-        context_manager_shutdown();
-        break;
+    }
+    unlock_global();
+
+    printf("[DLL] Context Destroying: id=%d, station=%s\n", ctx->context_id, ctx->station_id);
+
+    /* 释放 RTCM 资源 */
+    if (ctx->is_initialized) {
+        free_rtcm(&ctx->rtcm); // 直接调用 RTKLIB 的标准释放函数
     }
 
-    return TRUE;
+    unlock_context(ctx);
+    destroy_context_lock(ctx);
+
+    free(ctx);
 }
-#endif
+
+/**
+ * 增加 Context 引用计数
+ *
+ * @param handle Context 指针
+ */
+__declspec(dllexport) void rtklib_context_addref(void* handle) {
+    if (!handle) {
+        return;
+    }
+
+    rtklib_context_t* ctx = (rtklib_context_t*)handle;
+    lock_context(ctx);
+    ctx->ref_count++;
+    unlock_context(ctx);
+}
+
+/**
+ * 获取 Context 信息
+ *
+ * @param handle Context 指针
+ * @param station_id_out 输出站点ID缓冲区
+ * @param station_id_size 缓冲区大小
+ * @return Context ID，失败返回 -1
+ */
+__declspec(dllexport) int rtklib_get_context_info(void* handle, char* station_id_out, int station_id_size) {
+    if (!handle) {
+        return -1;
+    }
+
+    rtklib_context_t* ctx = (rtklib_context_t*)handle;
+
+    if (station_id_out && station_id_size > 0) {
+        lock_context(ctx);
+        strncpy(station_id_out, ctx->station_id, station_id_size - 1);
+        station_id_out[station_id_size - 1] = '\0';
+        unlock_context(ctx);
+    }
+
+    return ctx->context_id;
+}
+
+/* ============================================================
+ * 导出函数实现 - RTCM 解析（带 Context）
+ * ============================================================ */
+
+ /**
+  * 解析 RTCM 数据帧（带 Context）
+  *
+  * @param handle Context 指针
+  * @param buff 输入的二进制 RTCM 数据
+  * @param len 数据长度
+  * @param out_obs 输出的观测值数组
+  * @param max_obs 数组最大容量
+  * @return 解析出的卫星数量，失败返回 -1
+  */
+__declspec(dllexport) int rtklib_parse_rtcm_frame_ex(
+    void* handle,
+    unsigned char* buff,
+    int len,
+    java_obs_t* out_obs,
+    int max_obs
+) {
+    if (!handle || !buff || len <= 0 || !out_obs || max_obs <= 0) {
+        return -1;
+    }
+
+    rtklib_context_t* ctx = (rtklib_context_t*)handle;
+
+    lock_context(ctx);
+
+    /* 确保 Context 已初始化 */
+    if (!ctx->is_initialized) {
+        init_rtcm(&ctx->rtcm);
+        ctx->rtcm.time = utc2gpst(timeget());
+        ctx->is_initialized = 1;
+    }
+
+    int obs_count = 0;
+    int result = 0;
+
+    for (int i = 0; i < len; i++) {
+        result = input_rtcm3(&ctx->rtcm, buff[i]);
+        if (result == 1) {
+            for (int j = 0; j < ctx->rtcm.obs.n && j < max_obs; j++) {
+                out_obs[j].sat = ctx->rtcm.obs.data[j].sat;
+
+                /* 生成卫星名 (G01) */
+                satno2id(ctx->rtcm.obs.data[j].sat, out_obs[j].id);
+
+                for (int f = 0; f < 3; f++) {
+                    out_obs[j].P[f] = ctx->rtcm.obs.data[j].P[f];
+                    out_obs[j].L[f] = ctx->rtcm.obs.data[j].L[f];
+                    out_obs[j].snr[f] = (float)(ctx->rtcm.obs.data[j].SNR[f] * 0.25);
+
+                    /* code2obs 只传 1 个参数 */
+                    char* codeStr = code2obs(ctx->rtcm.obs.data[j].code[f]);
+
+                    if (codeStr) {
+                        strcpy(out_obs[j].code[f], codeStr);
+                    }
+                    else {
+                        out_obs[j].code[f][0] = '\0';
+                    }
+                }
+            }
+            obs_count = ctx->rtcm.obs.n;
+            break;
+        }
+    }
+
+    unlock_context(ctx);
+
+    return obs_count;
+}
+
+/* ============================================================
+ * 导出函数实现 - 兼容旧接口
+ * ============================================================ */
+
+ /**
+  * 解析 RTCM 数据帧（旧接口，使用全局静态 Context）
+  *
+  * @deprecated 建议使用 rtklib_parse_rtcm_frame_ex
+  * @param buff 输入的二进制 RTCM 数据
+  * @param len 数据长度
+  * @param out_obs 输出的观测值数组
+  * @param max_obs 数组最大容量
+  * @return 解析出的卫星数量
+  */
+__declspec(dllexport) int parse_rtcm_frame(
+    unsigned char* buff,
+    int len,
+    java_obs_t* out_obs,
+    int max_obs
+) {
+    /* 使用全局锁保护静态状态 */
+    lock_global();
+
+    if (!g_is_initialized) {
+        init_rtcm(&g_rtcm);
+        g_rtcm.time = utc2gpst(timeget());
+        g_is_initialized = 1;
+        printf("[DLL] RTCM Context Initialized (Static Mode - DEPRECATED)\n");
+    }
+
+    int obs_count = 0;
+    int result = 0;
+
+    for (int i = 0; i < len; i++) {
+        result = input_rtcm3(&g_rtcm, buff[i]);
+        if (result == 1) {
+            for (int j = 0; j < g_rtcm.obs.n && j < max_obs; j++) {
+                out_obs[j].sat = g_rtcm.obs.data[j].sat;
+
+                /* 生成卫星名 (G01) */
+                satno2id(g_rtcm.obs.data[j].sat, out_obs[j].id);
+
+                for (int f = 0; f < 3; f++) {
+                    out_obs[j].P[f] = g_rtcm.obs.data[j].P[f];
+                    out_obs[j].L[f] = g_rtcm.obs.data[j].L[f];
+                    out_obs[j].snr[f] = (float)(g_rtcm.obs.data[j].SNR[f] * 0.25);
+
+                    char* codeStr = code2obs(g_rtcm.obs.data[j].code[f]);
+
+                    if (codeStr) {
+                        strcpy(out_obs[j].code[f], codeStr);
+                    }
+                    else {
+                        out_obs[j].code[f][0] = '\0';
+                    }
+                }
+            }
+            obs_count = g_rtcm.obs.n;
+            break;
+        }
+    }
+
+    unlock_global();
+
+    return obs_count;
+}
+
+/* ============================================================
+ * 导出函数实现 - 工具函数
+ * ============================================================ */
+
+ /**
+  * 获取 DLL 版本信息
+  *
+  * @return 版本字符串
+  */
+__declspec(dllexport) const char* rtklib_get_version(void) {
+    return "rtklib_bridge v2.0.0 - Multi-Context Support";
+}
+
+/**
+ * 获取当前活跃的 Context 数量
+ *
+ * @return 活跃 Context 数量
+ */
+__declspec(dllexport) int rtklib_get_active_context_count(void) {
+    int count = 0;
+    lock_global();
+    for (int i = 0; i < MAX_CONTEXTS; i++) {
+        if (g_contexts[i] != NULL) {
+            count++;
+        }
+    }
+    unlock_global();
+    return count;
+}
+
+/**
+ * 重置 Context 的 RTCM 状态
+ *
+ * @param handle Context 指针
+ * @return 0 成功，-1 失败
+ */
+__declspec(dllexport) int rtklib_reset_context(void* handle) {
+    if (!handle) {
+        return -1;
+    }
+
+    rtklib_context_t* ctx = (rtklib_context_t*)handle;
+
+    lock_context(ctx);
+
+    /* 释放旧资源 */
+    if (ctx->rtcm.dgps) {
+        free(ctx->rtcm.dgps);
+        ctx->rtcm.dgps = NULL;
+    }
+
+    /* 重新初始化 */
+    memset(&ctx->rtcm, 0, sizeof(rtcm_t));
+    init_rtcm(&ctx->rtcm);
+    ctx->rtcm.time = utc2gpst(timeget());
+
+    unlock_context(ctx);
+
+    printf("[DLL] Context Reset: id=%d\n", ctx->context_id);
+
+    return 0;
+}

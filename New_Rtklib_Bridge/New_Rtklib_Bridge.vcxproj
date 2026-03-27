@@ -123,19 +123,15 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClInclude Include="..\..\rtklib_bridge\rtklib_bridge\rtklib.h" />
-    <ClInclude Include="java_obs.h" />
-    <ClInclude Include="context_manager.h" />
-    <ClInclude Include="rtklib_bridge.h" />
+    <ClCompile Include="rtcm.c" />
+    <ClCompile Include="rtcm2.c" />
+    <ClCompile Include="rtcm3.c" />
+    <ClCompile Include="rtcm3e.c" />
+    <ClCompile Include="rtkcmn.c" />
+    <ClCompile Include="rtklib_bridge.c" />
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="..\..\rtklib_bridge\rtklib_bridge\rtcm.c" />
-    <ClCompile Include="..\..\rtklib_bridge\rtklib_bridge\rtcm2.c" />
-    <ClCompile Include="..\..\rtklib_bridge\rtklib_bridge\rtcm3.c" />
-    <ClCompile Include="..\..\rtklib_bridge\rtklib_bridge\rtcm3e.c" />
-    <ClCompile Include="..\..\rtklib_bridge\rtklib_bridge\rtkcmn.c" />
-    <ClCompile Include="context_manager.c" />
-    <ClCompile Include="rtklib_bridge.c" />
+    <ClInclude Include="rtklib.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

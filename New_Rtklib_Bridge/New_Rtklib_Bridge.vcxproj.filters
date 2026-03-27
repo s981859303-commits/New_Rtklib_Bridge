@@ -15,40 +15,28 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="..\..\rtklib_bridge\rtklib_bridge\rtklib.h">
-      <Filter>头文件</Filter>
-    </ClInclude>
-    <ClInclude Include="java_obs.h">
-      <Filter>头文件</Filter>
-    </ClInclude>
-    <ClInclude Include="context_manager.h">
-      <Filter>头文件</Filter>
-    </ClInclude>
-    <ClInclude Include="rtklib_bridge.h">
-      <Filter>头文件</Filter>
-    </ClInclude>
-  </ItemGroup>
-  <ItemGroup>
-    <ClCompile Include="..\..\rtklib_bridge\rtklib_bridge\rtcm3e.c">
-      <Filter>源文件</Filter>
-    </ClCompile>
-    <ClCompile Include="..\..\rtklib_bridge\rtklib_bridge\rtkcmn.c">
-      <Filter>源文件</Filter>
-    </ClCompile>
-    <ClCompile Include="..\..\rtklib_bridge\rtklib_bridge\rtcm.c">
-      <Filter>源文件</Filter>
-    </ClCompile>
-    <ClCompile Include="..\..\rtklib_bridge\rtklib_bridge\rtcm2.c">
-      <Filter>源文件</Filter>
-    </ClCompile>
-    <ClCompile Include="..\..\rtklib_bridge\rtklib_bridge\rtcm3.c">
-      <Filter>源文件</Filter>
-    </ClCompile>
     <ClCompile Include="rtklib_bridge.c">
       <Filter>源文件</Filter>
     </ClCompile>
-    <ClCompile Include="context_manager.c">
+    <ClCompile Include="rtcm.c">
       <Filter>源文件</Filter>
     </ClCompile>
+    <ClCompile Include="rtcm2.c">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="rtcm3.c">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="rtcm3e.c">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="rtkcmn.c">
+      <Filter>源文件</Filter>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="rtklib.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
   </ItemGroup>
 </Project>
