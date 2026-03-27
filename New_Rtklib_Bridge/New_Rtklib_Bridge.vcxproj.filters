@@ -38,5 +38,8 @@
     <ClInclude Include="rtklib.h">
       <Filter>头文件</Filter>
     </ClInclude>
+    <ClInclude Include="rtklib_bridge.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
   </ItemGroup>
 </Project>

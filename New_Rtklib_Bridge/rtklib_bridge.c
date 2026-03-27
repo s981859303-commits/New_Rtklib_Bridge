@@ -1,5 +1,5 @@
 /*
- * 文件路径：rtklib_bridge/bridge.c
+ * 文件路径：rtklib_bridge/rtklib_bridge.c
  *
  * 改造说明：
  * 1. 新增 rtklib_context_t 结构体，封装所有需要隔离的状态
@@ -30,7 +30,9 @@
 extern int showmsg(const char* format, ...) { return 0; }
 extern void settspan(gtime_t ts, gtime_t te) {}
 
-/* 观测数据结构体（用于Java交互） */
+/* ============================================================
+ * 观测数据结构体（用于Java交互）
+ * ============================================================ */
 typedef struct {
     int sat;
     double P[3];
@@ -39,6 +41,16 @@ typedef struct {
     char id[8];
     char code[3][8]; /* 存放 1C, 2W 等代码 */
 } java_obs_t;
+
+/* ============================================================
+ * Context 统计信息结构体（新增）
+ * ============================================================ */
+typedef struct {
+    int totalFrames;        /* 总帧数 */
+    int totalObs;           /* 总观测值数 */
+    int errorCount;         /* 错误计数 */
+    int lastMessageType;    /* 最后消息类型 */
+} context_stats_t;
 
 /* ============================================================
  * Context 结构体定义
@@ -57,6 +69,12 @@ typedef struct rtklib_context {
 #endif
 
     int ref_count;                  /* 引用计数 */
+
+    /* 统计信息（新增） */
+    int total_frames;               /* 总帧数 */
+    int total_obs;                  /* 总观测值数 */
+    int error_count;                /* 错误计数 */
+    int last_message_type;          /* 最后消息类型 */
 } rtklib_context_t;
 
 /* ============================================================
@@ -170,6 +188,12 @@ __declspec(dllexport) void* rtklib_create_context(const char* station_id) {
     ctx->is_initialized = 1;
     ctx->ref_count = 1;
 
+    /* 初始化统计信息 */
+    ctx->total_frames = 0;
+    ctx->total_obs = 0;
+    ctx->error_count = 0;
+    ctx->last_message_type = 0;
+
     /* 分配 Context ID */
     lock_global();
     ctx->context_id = g_next_context_id++;
@@ -200,10 +224,10 @@ __declspec(dllexport) void* rtklib_create_context(const char* station_id) {
 }
 
 /**
- * 销毁 Context
- *
- * @param handle Context 指针
- */
+* 销毁 Context
+*
+* @param handle Context 指针
+*/
 __declspec(dllexport) void rtklib_destroy_context(void* handle) {
     if (!handle) {
         return;
@@ -234,7 +258,7 @@ __declspec(dllexport) void rtklib_destroy_context(void* handle) {
 
     /* 释放 RTCM 资源 */
     if (ctx->is_initialized) {
-        free_rtcm(&ctx->rtcm); // 直接调用 RTKLIB 的标准释放函数
+        free_rtcm(&ctx->rtcm);
     }
 
     unlock_context(ctx);
@@ -244,10 +268,10 @@ __declspec(dllexport) void rtklib_destroy_context(void* handle) {
 }
 
 /**
- * 增加 Context 引用计数
- *
- * @param handle Context 指针
- */
+* 增加 Context 引用计数
+*
+* @param handle Context 指针
+*/
 __declspec(dllexport) void rtklib_context_addref(void* handle) {
     if (!handle) {
         return;
@@ -260,13 +284,13 @@ __declspec(dllexport) void rtklib_context_addref(void* handle) {
 }
 
 /**
- * 获取 Context 信息
- *
- * @param handle Context 指针
- * @param station_id_out 输出站点ID缓冲区
- * @param station_id_size 缓冲区大小
- * @return Context ID，失败返回 -1
- */
+* 获取 Context 信息
+*
+* @param handle Context 指针
+* @param station_id_out 输出站点ID缓冲区
+* @param station_id_size 缓冲区大小
+* @return Context ID，失败返回 -1
+*/
 __declspec(dllexport) int rtklib_get_context_info(void* handle, char* station_id_out, int station_id_size) {
     if (!handle) {
         return -1;
@@ -326,6 +350,10 @@ __declspec(dllexport) int rtklib_parse_rtcm_frame_ex(
     for (int i = 0; i < len; i++) {
         result = input_rtcm3(&ctx->rtcm, buff[i]);
         if (result == 1) {
+            /* 更新统计信息 */
+            ctx->total_frames++;
+            ctx->last_message_type = ctx->rtcm.msgtype;
+
             for (int j = 0; j < ctx->rtcm.obs.n && j < max_obs; j++) {
                 out_obs[j].sat = ctx->rtcm.obs.data[j].sat;
 
@@ -349,6 +377,7 @@ __declspec(dllexport) int rtklib_parse_rtcm_frame_ex(
                 }
             }
             obs_count = ctx->rtcm.obs.n;
+            ctx->total_obs += obs_count;
             break;
         }
     }
@@ -439,10 +468,10 @@ __declspec(dllexport) const char* rtklib_get_version(void) {
 }
 
 /**
- * 获取当前活跃的 Context 数量
- *
- * @return 活跃 Context 数量
- */
+* 获取当前活跃的 Context 数量
+*
+* @return 活跃 Context 数量
+*/
 __declspec(dllexport) int rtklib_get_active_context_count(void) {
     int count = 0;
     lock_global();
@@ -456,11 +485,11 @@ __declspec(dllexport) int rtklib_get_active_context_count(void) {
 }
 
 /**
- * 重置 Context 的 RTCM 状态
- *
- * @param handle Context 指针
- * @return 0 成功，-1 失败
- */
+* 重置 Context 的 RTCM 状态
+*
+* @param handle Context 指针
+* @return 0 成功，-1 失败
+*/
 __declspec(dllexport) int rtklib_reset_context(void* handle) {
     if (!handle) {
         return -1;
@@ -481,9 +510,39 @@ __declspec(dllexport) int rtklib_reset_context(void* handle) {
     init_rtcm(&ctx->rtcm);
     ctx->rtcm.time = utc2gpst(timeget());
 
+    /* 重置统计信息 */
+    ctx->total_frames = 0;
+    ctx->total_obs = 0;
+    ctx->error_count = 0;
+    ctx->last_message_type = 0;
+
     unlock_context(ctx);
 
     printf("[DLL] Context Reset: id=%d\n", ctx->context_id);
+
+    return 0;
+}
+
+/**
+* 获取 Context 统计信息
+*
+* @param handle Context 指针
+* @param stats 输出的统计信息结构体
+* @return 0 成功，-1 失败
+*/
+__declspec(dllexport) int rtklib_get_context_stats(void* handle, context_stats_t* stats) {
+    if (!handle || !stats) {
+        return -1;
+    }
+
+    rtklib_context_t* ctx = (rtklib_context_t*)handle;
+
+    lock_context(ctx);
+    stats->totalFrames = ctx->total_frames;
+    stats->totalObs = ctx->total_obs;
+    stats->errorCount = ctx->error_count;
+    stats->lastMessageType = ctx->last_message_type;
+    unlock_context(ctx);
 
     return 0;
 }
