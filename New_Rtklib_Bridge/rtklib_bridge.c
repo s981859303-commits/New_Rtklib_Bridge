@@ -15,12 +15,15 @@
 #define ENAGAL 1
 #define NFREQ  3
 
+
 #include "rtklib.h"
 #include <string.h>
 #include <stdlib.h>
 
 #ifdef _WIN32
 #include <windows.h>
+#pragma comment(lib, "winmm.lib")   /* 引入 Windows 多媒体时间库 (解决 timeGetTime) */
+#pragma comment(lib, "ws2_32.lib")  /* 引入 Windows 网络库 (RTKLIB 底层通常需要) */
 #endif
 
  /* 外部回调函数（RTKLIB需要） */

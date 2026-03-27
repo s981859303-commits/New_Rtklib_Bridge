@@ -71,9 +71,9 @@ extern "C" {
 
 #ifdef _MSC_VER
 #ifdef WIN_DLL /* for Windows DLL */
-#define EXPORT __declspec(dllexport)
+#define EXPORT
 #else
-#define EXPORT __declspec(dllimport)
+#define EXPORT
 #endif
 #else
 #define EXPORT
